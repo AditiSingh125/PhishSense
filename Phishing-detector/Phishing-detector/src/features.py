@@ -1,14 +1,17 @@
 import math, ssl, socket, datetime
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlparse
 import tldextract, whois, requests
 from bs4 import BeautifulSoup
 
 KEYWORDS = ["login", "verify", "secure", "account", "bank", "update", "signin", "confirm"]
+
 def homepage(u):
     if not u.startswith(("http://", "https://")):
         u = "http://" + u
     p = urlparse(u)
     return f"{p.scheme}://{p.hostname}"
+
 def _norm(url):
     return url if url.startswith(("http://", "https://")) else "http://" + url
 
@@ -34,6 +37,7 @@ def url_features(url):
         "keyword_count": sum(k in url.lower() for k in KEYWORDS),
         "uses_https": int(p.scheme == "https"),
     }
+
 def _registered(host):
     ext = tldextract.extract(host or "")
     return getattr(ext, "top_domain_under_public_suffix", "") or ext.registered_domain
@@ -45,12 +49,33 @@ def domain_features(url):
     ext = tldextract.extract(_norm(url))
     domain = getattr(ext, "top_domain_under_public_suffix", "") or ext.registered_domain
     out = {"domain_age_days": -1, "days_to_expiry": -1, "whois_available": 0}
+    now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+
+    # 1. Try RDAP first (fast JSON API, works for .vet, .io, .ai, .com, .org)
+    try:
+        r = requests.get(f"https://rdap.org/domain/{domain}", timeout=3)
+        if r.status_code == 200:
+            for ev in r.json().get("events", []):
+                action = ev.get("eventAction", "")
+                dt_str = ev.get("eventDate", "")[:19]
+                if action == "registration" and dt_str:
+                    created = datetime.datetime.fromisoformat(dt_str)
+                    out["domain_age_days"] = max(0, (now - created).days)
+                    out["whois_available"] = 1
+                elif action == "expiration" and dt_str:
+                    expires = datetime.datetime.fromisoformat(dt_str)
+                    out["days_to_expiry"] = (expires - now).days
+            if out["whois_available"] == 1:
+                return out
+    except Exception:
+        pass
+
+    # 2. Fallback to standard WHOIS
     try:
         w = whois.whois(domain)
         created, expires = _first(w.creation_date), _first(w.expiration_date)
-        now = datetime.datetime.now()
         if created:
-            out["domain_age_days"] = (now - created.replace(tzinfo=None)).days
+            out["domain_age_days"] = max(0, (now - created.replace(tzinfo=None)).days)
             out["whois_available"] = 1
         if expires:
             out["days_to_expiry"] = (expires.replace(tzinfo=None) - now).days
@@ -63,13 +88,13 @@ def ssl_features(url):
     out = {"cert_valid": 0, "cert_age_days": -1}
     try:
         ctx = ssl.create_default_context()
-        with socket.create_connection((host, 443), timeout=5) as s:
+        with socket.create_connection((host, 443), timeout=3) as s:
             with ctx.wrap_socket(s, server_hostname=host) as ss:
                 cert = ss.getpeercert()
         out["cert_valid"] = 1
         start = datetime.datetime.strptime(cert["notBefore"], "%b %d %H:%M:%S %Y %Z")
         now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
-        out["cert_age_days"] = (now - start).days
+        out["cert_age_days"] = max(0, (now - start).days)
     except Exception:
         pass
     return out
@@ -80,7 +105,7 @@ def html_features(url):
            "form_external": 0, "num_iframes": 0, "external_link_ratio": 0.0,
            "empty_link_ratio": 0.0, "num_external_scripts": 0}
     try:
-        r = requests.get(url, timeout=8, headers={"User-Agent": "Mozilla/5.0 (college research project)"})
+        r = requests.get(url, timeout=4, headers={"User-Agent": "Mozilla/5.0"})
         out["fetch_ok"] = 1
         out["num_redirects"] = len(r.history)
         soup = BeautifulSoup(r.text, "html.parser")
@@ -104,8 +129,14 @@ def html_features(url):
         pass
     return out
 
+def extract_all_parallel(url):
+    uf = url_features(url)
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        f_dom = ex.submit(domain_features, url)
+        f_ssl = ex.submit(ssl_features, url)
+        f_htm = ex.submit(html_features, url)
+        return uf, f_dom.result(), f_ssl.result(), f_htm.result()
+
 def extract_features(url):
-    f = {}
-    for part in (url_features, domain_features, ssl_features, html_features):
-        f.update(part(url))
-    return f
+    uf, df, sf, hf = extract_all_parallel(url)
+    return {**uf, **df, **sf, **hf}
